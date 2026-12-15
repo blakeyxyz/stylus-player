@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="robots" content="noindex">
+<title>Stylus player</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}iframe{position:absolute;inset:0;width:100%;height:100%;border:0;visibility:hidden}iframe.cur{visibility:visible}</style>
+</head>
+<body>
+<script>
+// Stylus player page. Hosted on your own site and shown inside the Stylus side panel, so YouTube sees a normal web page
+// (and your own browser extensions treat it like one). It only plays the video ids Stylus sends it and stores nothing.
+// Hidden YouTube embed players driven through the documented IFrame postMessage protocol.
+// Used by the side panel (default player mode) and, in "Discogs tab" mode, by content.js inside a Discogs page.
+// One active frame plays; up to `warmMax` paused frames keep the next records' first tracks cued so a switch is near-instant.
+function YTHost(root, origin, onEvent, warmMax = 2) {
+  const frames = new Map(); let cur = null, n = 0;
+  const k = (id, s) => id + '|' + (s | 0);
+  const post = (e, o) => { try { e.f.contentWindow.postMessage(JSON.stringify(o), '*'); } catch {} };
+  function send(e, func, args = []) { const m = { event: 'command', func, args, id: e.n, channel: 'widget' }; if (e.ready) post(e, m); else e.q.push(m); }
+  function make(id, start, autoplay) {
+    const f = document.createElement('iframe');
+    f.className = 'yt-f'; f.allow = 'autoplay; encrypted-media'; f.width = 200; f.height = 200; f.tabIndex = -1;
+    f.setAttribute('aria-hidden', 'true');
+    f.src = `https://www.youtube.com/embed/${encodeURIComponent(id)}?enablejsapi=1&autoplay=${autoplay ? 1 : 0}&start=${start | 0}&rel=0&playsinline=1&controls=0&disablekb=1&fs=0&iv_load_policy=3&modestbranding=1&stylus=1&origin=${encodeURIComponent(origin)}`;
+    const e = { f, id, start: start | 0, ready: false, q: [], n: ++n, hs: null };
+    ['onStateChange', 'onError'].forEach((ev) => e.q.push({ event: 'command', func: 'addEventListener', args: [ev], id: e.n, channel: 'widget' }));
+    // The player only listens after its script boots: keep saying hello until it answers, then flush queued commands.
+    f.addEventListener('load', () => { let c = 0; clearInterval(e.hs); e.hs = setInterval(() => { if (e.ready || ++c > 40) { clearInterval(e.hs); return; } post(e, { event: 'listening', id: e.n, channel: 'widget' }); }, 120); post(e, { event: 'listening', id: e.n, channel: 'widget' }); });
+    root.append(f); return e;
+  }
+  function drop(e) { if (!e) return; clearInterval(e.hs); e.f.remove(); }
+  addEventListener('message', (ev) => {
+    if (typeof ev.data !== 'string' || ev.data[0] !== '{') return;
+    let e = null; for (const x of frames.values()) if (x.f.contentWindow === ev.source) e = x;
+    if (cur && cur.f.contentWindow === ev.source) e = cur;
+    if (!e) return; let d; try { d = JSON.parse(ev.data); } catch { return; }
+    if (!e.ready) { e.ready = true; clearInterval(e.hs); e.q.splice(0).forEach((m) => post(e, m)); }
+    if (e !== cur) return;
+    if (d.event === 'onError') onEvent({ type: 'error', code: d.info });
+    else if (d.event === 'onStateChange') onEvent({ type: 'info', info: { playerState: d.info } });
+    else if ((d.event === 'infoDelivery' || d.event === 'initialDelivery') && d.info) onEvent({ type: 'info', info: d.info });
+  });
+  return {
+    // Start (or cue) a video. Uses a pre-warmed frame if one matches, else reuses the active player, else makes one.
+    load(id, start, autoplay) {
+      const key = k(id, start), w = frames.get(key);
+      if (w) { frames.delete(key); drop(cur); cur = w; cur.f.classList.add('cur'); if (autoplay) send(cur, 'playVideo'); return 'warm'; }
+      if (cur && cur.ready) { send(cur, autoplay ? 'loadVideoById' : 'cueVideoById', [{ videoId: id, startSeconds: start | 0, suggestedQuality: 'small' }]); cur.id = id; return 'reuse'; }
+      drop(cur); cur = make(id, start, autoplay); cur.f.classList.add('cur'); return 'new';
+    },
+    warm(items) {
+      const want = new Set((items || []).slice(0, warmMax).map((x) => k(x.id, x.start)));
+      for (const [key, e] of frames) if (!want.has(key)) { drop(e); frames.delete(key); }
+      for (const x of (items || []).slice(0, warmMax)) { const key = k(x.id, x.start); if (!frames.has(key) && !(cur && cur.id === x.id)) frames.set(key, make(x.id, x.start, false)); }
+    },
+    cmd(func, args) { if (cur) send(cur, func, args || []); },
+    stop() { drop(cur); cur = null; frames.forEach(drop); frames.clear(); },
+    get active() { return !!cur; },
+  };
+}
+
+(() => {
+  let parentOrigin = null;
+  const host = YTHost(document.body, location.origin, (ev) => { if (parentOrigin) parent.postMessage({ stylus: 1, t: 'ev', ev }, parentOrigin); }, 2);
+  addEventListener('message', (e) => {
+    if (e.source !== parent || !/^chrome-extension:\/\/[a-p]{32}$/.test(e.origin)) return; // only the Stylus panel that embeds this page
+    const m = e.data; if (!m || m.stylus !== 1) return;
+    parentOrigin = e.origin;
+    if (m.t === 'hello') parent.postMessage({ stylus: 1, t: 'ready', v: 1 }, e.origin);
+    else if (m.t === 'load') host.load(String(m.id), m.start | 0, !!m.autoplay);
+    else if (m.t === 'warm') host.warm(Array.isArray(m.items) ? m.items : []);
+    else if (m.t === 'cmd' && /^(playVideo|pauseVideo|seekTo|mute|unMute|setVolume)$/.test(m.func)) host.cmd(m.func, Array.isArray(m.args) ? m.args : []);
+    else if (m.t === 'stop') host.stop();
+  });
+})();
+</script>
+</body>
+</html>
